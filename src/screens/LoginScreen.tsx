@@ -186,12 +186,12 @@ export const LoginScreen: React.FC = () => {
                 value={serverUrl}
                 onChangeText={setServerUrl}
                 autoCapitalize="none"
-                placeholder="http://localhost:3000/api/v1"
+                placeholder="https://chat.smputra.com/api/v1"
                 placeholderTextColor="#808080"
                 style={styles.input}
               />
               <Text style={styles.serverHint}>
-                Web: http://localhost:3000/api/v1 • Emulator: http://10.0.2.2:3000/api/v1 • HP Wi-Fi: http://&lt;IP-LAN&gt;:3000/api/v1
+                Production: https://chat.smputra.com/api/v1 • Lokal Web: http://localhost:3000/api/v1 • Emulator: http://10.0.2.2:3000/api/v1
               </Text>
             </View>
           )}

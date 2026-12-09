@@ -15,7 +15,7 @@ import {
 } from '../types/bbm';
 
 const AUTH_TOKEN_KEY = '@bbm_nestjs_access_token';
-const API_URL_KEY = '@bbm_nestjs_api_url';
+const API_URL_KEY = '@bbm_nestjs_api_url_v2';
 
 export interface ActionResult {
   ok: boolean;

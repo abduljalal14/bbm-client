@@ -1,4 +1,3 @@
-import { Platform } from 'react-native';
 import {
   AvailabilityStatus,
   BbmGroup,
@@ -12,11 +11,10 @@ import {
   UserProfile,
 } from '../types/bbm';
 
+export const PRODUCTION_API_BASE_URL = 'https://chat.smputra.com/api/v1';
+
 export function getDefaultApiBaseUrl(): string {
-  if (Platform.OS === 'android') {
-    return 'http://10.0.2.2:3000/api/v1';
-  }
-  return 'http://localhost:3000/api/v1';
+  return PRODUCTION_API_BASE_URL;
 }
 
 export function getSocketOrigin(apiBaseUrl: string): string {
