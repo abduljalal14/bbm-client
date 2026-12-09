@@ -69,15 +69,17 @@ export const ConversationScreen: React.FC<ConversationScreenProps> = ({
     return contact ? `${contact.lastSeen} • PIN ${contact.bbmPin}` : '';
   }, [conversation, isGroup, snapshot.contacts]);
 
-  const handleSend = () => {
+  const handleSend = async () => {
     if (!input.trim()) return;
-    if (timedSeconds) {
-      sendMessage(conversationId, input, 'timed', { timedSeconds });
-      setTimedSeconds(null);
-    } else {
-      sendMessage(conversationId, input, 'text');
-    }
+    const textToSend = input;
     setInput('');
+    if (timedSeconds) {
+      const secs = timedSeconds;
+      setTimedSeconds(null);
+      await sendMessage(conversationId, textToSend, 'timed', { timedSeconds: secs });
+    } else {
+      await sendMessage(conversationId, textToSend, 'text');
+    }
     setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 80);
   };
 

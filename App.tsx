@@ -47,8 +47,11 @@ const BbmAppShell: React.FC = () => {
   const {
     ready,
     isAuthenticated,
+    socketConnected,
     snapshot,
     theme,
+    refreshAll,
+    loadConversationMessages,
     markConversationRead,
     openOrCreateChat,
   } = useBbm();
@@ -78,12 +81,15 @@ const BbmAppShell: React.FC = () => {
 
   const openConversation = (conversationId: string) => {
     markConversationRead(conversationId);
+    void loadConversationMessages(conversationId);
     setRoute({ name: 'conversation', conversationId });
   };
 
-  const handleStartChat = (contactId: string, isPrivate = false) => {
-    const convId = openOrCreateChat(contactId, isPrivate);
-    openConversation(convId);
+  const handleStartChat = async (contactId: string, isPrivate = false) => {
+    const convId = await openOrCreateChat(contactId, isPrivate);
+    if (convId) {
+      openConversation(convId);
+    }
   };
 
   const totalUnread = snapshot.conversations.reduce(
@@ -147,10 +153,27 @@ const BbmAppShell: React.FC = () => {
                 style={styles.searchInput}
               />
             ) : (
-              <Text style={styles.toolbarTitle}>
-                BBM • {TABS.find((t) => t.key === activeTab)?.label}
-              </Text>
+              <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', marginLeft: 6, gap: 6 }}>
+                <Text style={styles.toolbarTitle}>
+                  BBM • {TABS.find((t) => t.key === activeTab)?.label}
+                </Text>
+                <View
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: 4,
+                    backgroundColor: socketConnected ? '#58c473' : '#f7941e',
+                  }}
+                />
+              </View>
             )}
+
+            <TouchableOpacity
+              style={styles.toolbarBtn}
+              onPress={() => void refreshAll()}
+            >
+              <MaterialCommunityIcons name="refresh" size={22} color="#ffffff" />
+            </TouchableOpacity>
 
             <TouchableOpacity
               style={styles.toolbarBtn}
@@ -239,7 +262,7 @@ const BbmAppShell: React.FC = () => {
             {activeTab === 'contacts' && (
               <ContactsScreen
                 searchQuery={searchQuery}
-                onStartChat={handleStartChat}
+                onStartChat={(cid, isPriv) => void handleStartChat(cid, isPriv)}
                 onOpenInvites={() => setRoute({ name: 'invites' })}
               />
             )}
@@ -289,11 +312,9 @@ const styles = StyleSheet.create({
     padding: 8,
   },
   toolbarTitle: {
-    flex: 1,
     color: '#ffffff',
     fontSize: 18,
     fontWeight: '700',
-    marginLeft: 6,
   },
   searchInput: {
     flex: 1,

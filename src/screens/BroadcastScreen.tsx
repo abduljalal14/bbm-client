@@ -28,12 +28,12 @@ export const BroadcastScreen: React.FC<BroadcastScreenProps> = ({ onBack }) => {
     );
   };
 
-  const handleSend = () => {
+  const handleSend = async () => {
     if (selectedIds.length === 0 || !message.trim()) {
       Alert.alert('Lengkapi Broadcast', 'Pilih minimal 1 kontak dan tulis pesan.');
       return;
     }
-    sendBroadcast(selectedIds, message);
+    await sendBroadcast(selectedIds, message);
     Alert.alert(
       'Broadcast Sent',
       `Pesan broadcast dikirim ke ${selectedIds.length} kontak.`

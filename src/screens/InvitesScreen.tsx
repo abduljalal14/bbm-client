@@ -25,8 +25,8 @@ export const InvitesScreen: React.FC<InvitesScreenProps> = ({ onBack }) => {
   const received = snapshot.invites.filter((i) => i.direction === 'received');
   const sent = snapshot.invites.filter((i) => i.direction === 'sent');
 
-  const handleSendInvite = () => {
-    const res = addInviteByPin(pinInput, inviteMsg);
+  const handleSendInvite = async () => {
+    const res = await addInviteByPin(pinInput, inviteMsg);
     if (!res.ok) {
       Alert.alert('PIN Tidak Valid', res.error ?? 'Cek kembali PIN BBM.');
       return;

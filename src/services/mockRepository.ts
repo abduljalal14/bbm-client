@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { BBM_PALETTE } from '../theme/colors';
+import { getDefaultApiBaseUrl } from './nestjsApi';
 import { BbmSnapshot, IBbmRepository } from './repository';
 
 const STORAGE_KEY = '@bbm_client_snapshot_v2';
@@ -422,8 +423,8 @@ export function createInitialSnapshot(): BbmSnapshot {
       fontSize: 'medium',
       pingVibration: true,
       showReadReceipts: true,
-      backendTarget: 'mock',
-      apiBaseUrl: 'http://localhost:8000/api',
+      backendTarget: 'nestjs',
+      apiBaseUrl: getDefaultApiBaseUrl(),
     },
   };
 }

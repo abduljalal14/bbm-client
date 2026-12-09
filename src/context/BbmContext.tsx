@@ -1,47 +1,84 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { Vibration } from 'react-native';
+import { Alert, Vibration } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { BbmSnapshot } from '../services/repository';
 import { createInitialSnapshot, defaultRepository } from '../services/mockRepository';
-import { BBM_PALETTE, BbmTheme, DARK_THEME, LIGHT_THEME } from '../theme/colors';
+import { getDefaultApiBaseUrl, nestApi } from '../services/nestjsApi';
+import { realtimeClient } from '../services/realtimeClient';
 import { playBbmSound } from '../services/soundService';
+import { BBM_PALETTE, BbmTheme, DARK_THEME, LIGHT_THEME } from '../theme/colors';
 import {
   AppSettings,
-  AvailabilityStatus,
   Message,
   MessageKind,
   UserProfile,
 } from '../types/bbm';
 
+const AUTH_TOKEN_KEY = '@bbm_nestjs_access_token';
+const API_URL_KEY = '@bbm_nestjs_api_url';
+
+export interface ActionResult {
+  ok: boolean;
+  error?: string;
+}
+
 interface BbmContextValue {
   ready: boolean;
   isAuthenticated: boolean;
+  socketConnected: boolean;
+  apiBaseUrl: string;
   snapshot: BbmSnapshot;
   theme: BbmTheme;
   chatFontSizePx: number;
-  signIn: (email: string, displayName?: string) => void;
-  signOut: () => void;
+  setApiBaseUrl: (url: string) => void;
+  register: (
+    displayName: string,
+    email: string,
+    password: string,
+    serverUrl?: string
+  ) => Promise<ActionResult>;
+  signIn: (
+    email: string,
+    password: string,
+    serverUrl?: string
+  ) => Promise<ActionResult>;
+  signOut: () => Promise<void>;
+  refreshAll: () => Promise<void>;
+  loadConversationMessages: (conversationId: string) => Promise<void>;
   markConversationRead: (conversationId: string) => void;
-  openOrCreateChat: (contactId: string, isPrivate?: boolean) => string;
+  openOrCreateChat: (contactId: string, isPrivate?: boolean) => Promise<string | null>;
   sendMessage: (
     conversationId: string,
     text: string,
     kind?: MessageKind,
     options?: { timedSeconds?: number; voiceDurationSec?: number }
-  ) => void;
-  sendPing: (conversationId: string) => void;
-  retractMessage: (conversationId: string, messageId: string) => void;
-  sendBroadcast: (contactIds: string[], text: string) => void;
-  addInviteByPin: (pin: string, message: string) => { ok: boolean; error?: string };
-  acceptInvite: (inviteId: string) => void;
-  declineInvite: (inviteId: string) => void;
-  postFeedStatus: (content: string) => void;
-  toggleFeedLike: (feedId: string) => void;
-  toggleGroupListItem: (groupId: string, itemId: string) => void;
-  addGroupListItem: (groupId: string, title: string) => void;
-  addGroupEvent: (groupId: string, title: string, dateLabel: string, location: string) => void;
-  toggleChannelSubscription: (channelId: string) => void;
-  toggleChannelPostLike: (channelId: string, postId: string) => void;
-  updateProfile: (patch: Partial<Pick<UserProfile, 'displayName' | 'statusMessage' | 'availability' | 'listeningTo' | 'avatarIndex'>>) => void;
+  ) => Promise<void>;
+  sendPing: (conversationId: string) => Promise<void>;
+  retractMessage: (conversationId: string, messageId: string) => Promise<void>;
+  sendBroadcast: (contactIds: string[], text: string) => Promise<void>;
+  addInviteByPin: (pin: string, message: string) => Promise<ActionResult>;
+  acceptInvite: (inviteId: string) => Promise<void>;
+  declineInvite: (inviteId: string) => Promise<void>;
+  postFeedStatus: (content: string) => Promise<void>;
+  toggleFeedLike: (feedId: string) => Promise<void>;
+  toggleGroupListItem: (groupId: string, itemId: string) => Promise<void>;
+  addGroupListItem: (groupId: string, title: string) => Promise<void>;
+  addGroupEvent: (
+    groupId: string,
+    title: string,
+    dateLabel: string,
+    location: string
+  ) => Promise<void>;
+  toggleChannelSubscription: (channelId: string) => Promise<void>;
+  toggleChannelPostLike: (channelId: string, postId: string) => Promise<void>;
+  updateProfile: (
+    patch: Partial<
+      Pick<
+        UserProfile,
+        'displayName' | 'statusMessage' | 'availability' | 'listeningTo' | 'avatarIndex'
+      >
+    >
+  ) => Promise<void>;
   updateSettings: (patch: Partial<AppSettings>) => void;
   resetDemoData: () => Promise<void>;
 }
@@ -50,125 +87,337 @@ const BbmContext = createContext<BbmContextValue | null>(null);
 
 function nowTimeLabel(): string {
   const d = new Date();
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  return `${hh}:${mm}`;
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
 export const BbmProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [ready, setReady] = useState(false);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [socketConnected, setSocketConnected] = useState(false);
+  const [apiBaseUrl, setApiBaseUrlState] = useState<string>(getDefaultApiBaseUrl());
   const [snapshot, setSnapshot] = useState<BbmSnapshot>(createInitialSnapshot);
-  const timersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const activeConversationRef = useRef<string | null>(null);
+  const userIdRef = useRef<string>('me');
 
+  const setApiBaseUrl = (url: string) => {
+    const clean = url.trim().replace(/\/+$/, '');
+    setApiBaseUrlState(clean);
+    nestApi.setBaseUrl(clean);
+    void AsyncStorage.setItem(API_URL_KEY, clean);
+    setSnapshot((prev) => ({
+      ...prev,
+      settings: { ...prev.settings, apiBaseUrl: clean, backendTarget: 'nestjs' },
+    }));
+  };
+
+  const connectRealtime = (baseUrl: string, token: string, currentUserId: string) => {
+    userIdRef.current = currentUserId;
+    realtimeClient.connect(baseUrl, token, {
+      onConnectionChange: (connected) => setSocketConnected(connected),
+      onMessage: (ev) => {
+        const isOutgoing = ev.senderId === userIdRef.current;
+        if (!isOutgoing) {
+          playBbmSound('notification');
+          void nestApi.markDelivered(ev.conversationId).catch(() => undefined);
+          if (activeConversationRef.current === ev.conversationId) {
+            void nestApi.markRead(ev.conversationId).catch(() => undefined);
+          }
+        }
+        setSnapshot((prev) => {
+          const existingList = prev.messagesByConversation[ev.conversationId] ?? [];
+          if (existingList.some((m) => m.id === ev.id)) return prev;
+          const incomingMsg: Message = {
+            id: ev.id,
+            conversationId: ev.conversationId,
+            senderId: ev.senderId,
+            senderName: isOutgoing ? prev.user.displayName : 'Contact',
+            kind: ev.kind,
+            text: ev.text,
+            createdAt: nowTimeLabel(),
+            status: ev.status,
+            isOutgoing,
+            timedSeconds: ev.timedSeconds ?? undefined,
+          };
+          const hasConv = prev.conversations.some((c) => c.id === ev.conversationId);
+          return {
+            ...prev,
+            conversations: hasConv
+              ? prev.conversations.map((c) =>
+                  c.id === ev.conversationId
+                    ? {
+                        ...c,
+                        lastMessageText: ev.text,
+                        lastMessageKind: ev.kind,
+                        lastMessageTime: nowTimeLabel(),
+                        lastMessageOutgoing: isOutgoing,
+                        lastMessageStatus: ev.status,
+                        unreadCount:
+                          isOutgoing || activeConversationRef.current === ev.conversationId
+                            ? c.unreadCount
+                            : c.unreadCount + 1,
+                      }
+                    : c
+                )
+              : prev.conversations,
+            messagesByConversation: {
+              ...prev.messagesByConversation,
+              [ev.conversationId]: [...existingList, incomingMsg],
+            },
+          };
+        });
+        void refreshAll();
+      },
+      onPing: (ev) => {
+        const isOutgoing = ev.senderId === userIdRef.current;
+        if (!isOutgoing) {
+          Vibration.vibrate([0, 150, 80, 150]);
+          playBbmSound('ping');
+          void nestApi.markDelivered(ev.conversationId).catch(() => undefined);
+        }
+        setSnapshot((prev) => {
+          const existingList = prev.messagesByConversation[ev.conversationId] ?? [];
+          if (existingList.some((m) => m.id === ev.id)) return prev;
+          const pingMsg: Message = {
+            id: ev.id,
+            conversationId: ev.conversationId,
+            senderId: ev.senderId,
+            senderName: isOutgoing ? prev.user.displayName : 'Contact',
+            kind: 'ping',
+            text: 'PING!!!',
+            createdAt: nowTimeLabel(),
+            status: ev.status,
+            isOutgoing,
+          };
+          return {
+            ...prev,
+            messagesByConversation: {
+              ...prev.messagesByConversation,
+              [ev.conversationId]: [...existingList, pingMsg],
+            },
+          };
+        });
+        void refreshAll();
+      },
+      onReceipt: (ev) => {
+        setSnapshot((prev) => ({
+          ...prev,
+          conversations: prev.conversations.map((c) =>
+            c.id === ev.conversationId ? { ...c, lastMessageStatus: ev.status } : c
+          ),
+          messagesByConversation: {
+            ...prev.messagesByConversation,
+            [ev.conversationId]: (prev.messagesByConversation[ev.conversationId] ?? []).map(
+              (m) => (m.id === ev.messageId ? { ...m, status: ev.status } : m)
+            ),
+          },
+        }));
+      },
+      onRetracted: (ev) => {
+        setSnapshot((prev) => ({
+          ...prev,
+          messagesByConversation: {
+            ...prev.messagesByConversation,
+            [ev.conversationId]: (prev.messagesByConversation[ev.conversationId] ?? []).map(
+              (m) =>
+                m.id === ev.messageId
+                  ? { ...m, retracted: true, text: 'Message retracted' }
+                  : m
+            ),
+          },
+        }));
+      },
+      onOnlineUsers: (onlineIds) => {
+        const onlineSet = new Set(onlineIds);
+        setSnapshot((prev) => ({
+          ...prev,
+          contacts: prev.contacts.map((c) => ({
+            ...c,
+            lastSeen: onlineSet.has(c.id) ? 'Online' : 'Offline',
+          })),
+        }));
+      },
+    });
+  };
+
+  const refreshAll = async () => {
+    if (!nestApi.getAccessToken()) return;
+    try {
+      const [user, contacts, invites, conversations, groups, feeds, channels] =
+        await Promise.all([
+          nestApi.me(),
+          nestApi.listContacts(),
+          nestApi.listInvites(),
+          nestApi.listConversations(),
+          nestApi.listGroups(),
+          nestApi.listFeeds(),
+          nestApi.listChannels(),
+        ]);
+
+      userIdRef.current = user.id;
+      conversations.forEach((c) => realtimeClient.joinConversation(c.id));
+
+      setSnapshot((prev) => ({
+        ...prev,
+        user: {
+          ...prev.user,
+          ...user,
+          avatarColor: user.avatarColor || BBM_PALETTE.primaryAccent,
+        },
+        contacts,
+        invites,
+        conversations,
+        groups,
+        feeds,
+        channels,
+      }));
+    } catch {
+      // Keep current snapshot if a transient refresh fails
+    }
+  };
+
+  // Restore saved session & API URL on startup
   useEffect(() => {
     let mounted = true;
-    defaultRepository.loadSnapshot().then((loaded) => {
-      if (mounted) {
-        setSnapshot(loaded);
-        setReady(true);
+    (async () => {
+      try {
+        const [savedUrl, savedToken] = await Promise.all([
+          AsyncStorage.getItem(API_URL_KEY),
+          AsyncStorage.getItem(AUTH_TOKEN_KEY),
+        ]);
+        const effectiveUrl = savedUrl || getDefaultApiBaseUrl();
+        if (mounted) {
+          setApiBaseUrlState(effectiveUrl);
+        }
+        nestApi.setBaseUrl(effectiveUrl);
+
+        if (savedToken) {
+          nestApi.setAccessToken(savedToken);
+          try {
+            const me = await nestApi.me();
+            if (mounted) {
+              setIsAuthenticated(true);
+              connectRealtime(effectiveUrl, savedToken, me.id);
+              await refreshAll();
+            }
+          } catch {
+            nestApi.setAccessToken(null);
+            await AsyncStorage.removeItem(AUTH_TOKEN_KEY);
+          }
+        }
+      } finally {
+        if (mounted) setReady(true);
       }
-    });
+    })();
+
     return () => {
       mounted = false;
-      timersRef.current.forEach(clearTimeout);
+      realtimeClient.disconnect();
     };
   }, []);
 
-  const persist = (updater: (prev: BbmSnapshot) => BbmSnapshot) => {
-    setSnapshot((prev) => {
-      const next = updater(prev);
-      void defaultRepository.saveSnapshot(next);
-      return next;
-    });
+  const register = async (
+    displayName: string,
+    email: string,
+    password: string,
+    serverUrl?: string
+  ): Promise<ActionResult> => {
+    try {
+      const url = (serverUrl || apiBaseUrl).trim().replace(/\/+$/, '');
+      setApiBaseUrl(url);
+      const auth = await nestApi.register(displayName, email, password);
+      nestApi.setAccessToken(auth.accessToken);
+      await AsyncStorage.setItem(AUTH_TOKEN_KEY, auth.accessToken);
+      setIsAuthenticated(true);
+      connectRealtime(url, auth.accessToken, auth.user.id);
+      await refreshAll();
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Registrasi gagal',
+      };
+    }
   };
 
-  const schedule = (fn: () => void, ms: number) => {
-    const id = setTimeout(fn, ms);
-    timersRef.current.push(id);
+  const signIn = async (
+    email: string,
+    password: string,
+    serverUrl?: string
+  ): Promise<ActionResult> => {
+    try {
+      const url = (serverUrl || apiBaseUrl).trim().replace(/\/+$/, '');
+      setApiBaseUrl(url);
+      const auth = await nestApi.login(email, password);
+      nestApi.setAccessToken(auth.accessToken);
+      await AsyncStorage.setItem(AUTH_TOKEN_KEY, auth.accessToken);
+      setIsAuthenticated(true);
+      connectRealtime(url, auth.accessToken, auth.user.id);
+      await refreshAll();
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Login gagal',
+      };
+    }
   };
 
-  const signIn = (email: string, displayName?: string) => {
-    const cleanEmail = email.trim() || snapshot.user.email;
-    const cleanName = displayName?.trim() || snapshot.user.displayName;
-    persist((prev) => ({
-      ...prev,
-      user: {
-        ...prev.user,
-        email: cleanEmail,
-        displayName: cleanName,
-      },
-    }));
-    setIsAuthenticated(true);
-  };
-
-  const signOut = () => {
+  const signOut = async () => {
+    realtimeClient.disconnect();
+    nestApi.setAccessToken(null);
+    await AsyncStorage.removeItem(AUTH_TOKEN_KEY);
+    setSocketConnected(false);
     setIsAuthenticated(false);
   };
 
+  const loadConversationMessages = async (conversationId: string) => {
+    activeConversationRef.current = conversationId;
+    realtimeClient.joinConversation(conversationId);
+    try {
+      const msgs = await nestApi.listMessages(conversationId);
+      setSnapshot((prev) => ({
+        ...prev,
+        messagesByConversation: {
+          ...prev.messagesByConversation,
+          [conversationId]: msgs,
+        },
+      }));
+      await nestApi.markRead(conversationId).catch(() => undefined);
+    } catch {
+      // Ignore transient fetch errors
+    }
+  };
+
   const markConversationRead = (conversationId: string) => {
-    persist((prev) => ({
+    activeConversationRef.current = conversationId;
+    setSnapshot((prev) => ({
       ...prev,
       conversations: prev.conversations.map((c) =>
         c.id === conversationId ? { ...c, unreadCount: 0 } : c
       ),
     }));
+    void nestApi.markRead(conversationId).catch(() => undefined);
   };
 
-  const openOrCreateChat = (contactId: string, isPrivate = false): string => {
-    const existing = snapshot.conversations.find(
-      (c) =>
-        c.type === (isPrivate ? 'private' : 'direct') &&
-        c.participantIds.includes(contactId)
-    );
-    if (existing) {
-      return existing.id;
+  const openOrCreateChat = async (
+    contactId: string,
+    isPrivate = false
+  ): Promise<string | null> => {
+    try {
+      const conv = await nestApi.openOrCreateDirect(contactId, isPrivate);
+      await refreshAll();
+      await loadConversationMessages(conv.id);
+      return conv.id;
+    } catch (err) {
+      Alert.alert(
+        'Gagal Membuka Chat',
+        err instanceof Error ? err.message : 'Tidak dapat membuat percakapan'
+      );
+      return null;
     }
-    const contact = snapshot.contacts.find((c) => c.id === contactId);
-    const convId = `${isPrivate ? 'conv_priv' : 'conv'}_${Date.now()}`;
-    const newConv = {
-      id: convId,
-      type: (isPrivate ? 'private' : 'direct') as 'private' | 'direct',
-      title: isPrivate
-        ? `Private Chat • ${contact?.displayName ?? 'Contact'}`
-        : contact?.displayName ?? 'Contact',
-      participantIds: [contactId],
-      avatarColor: isPrivate ? BBM_PALETTE.privateChatToolbar : (contact?.avatarColor ?? BBM_PALETTE.primaryColor),
-      avatarIndex: isPrivate ? undefined : contact?.avatarIndex,
-      lastMessageText: isPrivate ? 'Private Chat started' : 'Start a conversation',
-      lastMessageKind: (isPrivate ? 'system' : 'text') as MessageKind,
-      lastMessageTime: nowTimeLabel(),
-      unreadCount: 0,
-    };
-
-    const initialMessages: Message[] = isPrivate
-      ? [
-          {
-            id: `sys_${Date.now()}`,
-            conversationId: convId,
-            senderId: 'system',
-            senderName: 'System',
-            kind: 'system',
-            text: 'Private Chat started. Names are hidden in notifications.',
-            createdAt: nowTimeLabel(),
-            status: 'read',
-            isOutgoing: false,
-          },
-        ]
-      : [];
-
-    persist((prev) => ({
-      ...prev,
-      conversations: [newConv, ...prev.conversations],
-      messagesByConversation: {
-        ...prev.messagesByConversation,
-        [convId]: initialMessages,
-      },
-    }));
-    return convId;
   };
 
-  const sendMessage = (
+  const sendMessage = async (
     conversationId: string,
     text: string,
     kind: MessageKind = 'text',
@@ -177,341 +426,192 @@ export const BbmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const trimmed = text.trim();
     if (!trimmed && kind !== 'ping' && kind !== 'voice_note') return;
 
-    const msgId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const time = nowTimeLabel();
-    const message: Message = {
-      id: msgId,
-      conversationId,
-      senderId: snapshot.user.id,
-      senderName: snapshot.user.displayName,
-      kind,
-      text: kind === 'ping' ? 'PING!!!' : trimmed || 'Voice Note',
-      createdAt: time,
-      status: 'sent',
-      isOutgoing: true,
-      timedSeconds: options?.timedSeconds,
-      voiceDurationSec: options?.voiceDurationSec,
-    };
-
-    persist((prev) => {
-      const list = prev.messagesByConversation[conversationId] ?? [];
-      const conversations = prev.conversations.map((c) =>
-        c.id === conversationId
-          ? {
-              ...c,
-              lastMessageText:
-                kind === 'timed'
-                  ? `Timed message (${options?.timedSeconds ?? 10}s)`
-                  : message.text,
-              lastMessageKind: kind,
-              lastMessageTime: time,
-              lastMessageStatus: 'sent' as const,
-              lastMessageOutgoing: true,
-            }
-          : c
+    try {
+      if (kind === 'voice_note') {
+        playBbmSound('voiceStart');
+      } else if (kind !== 'ping') {
+        playBbmSound('notification');
+      }
+      const res = await nestApi.sendMessage(
+        conversationId,
+        trimmed || 'Voice Note',
+        kind,
+        options
       );
-      return {
-        ...prev,
-        conversations,
-        messagesByConversation: {
-          ...prev.messagesByConversation,
-          [conversationId]: [...list, message],
-        },
-      };
-    });
-
-    if (kind === 'voice_note') {
-      playBbmSound('voiceStart');
-    } else if (kind !== 'ping') {
-      playBbmSound('notification');
-    }
-
-    // Simulate classic BBM status progression: ✓ (sent) -> D (delivered) -> R (read)
-    schedule(() => {
-      persist((prev) => ({
-        ...prev,
-        conversations: prev.conversations.map((c) =>
-          c.id === conversationId ? { ...c, lastMessageStatus: 'delivered' } : c
-        ),
-        messagesByConversation: {
-          ...prev.messagesByConversation,
-          [conversationId]: (prev.messagesByConversation[conversationId] ?? []).map((m) =>
-            m.id === msgId ? { ...m, status: 'delivered' } : m
-          ),
-        },
-      }));
-    }, 650);
-
-    schedule(() => {
-      persist((prev) => ({
-        ...prev,
-        conversations: prev.conversations.map((c) =>
-          c.id === conversationId ? { ...c, lastMessageStatus: 'read' } : c
-        ),
-        messagesByConversation: {
-          ...prev.messagesByConversation,
-          [conversationId]: (prev.messagesByConversation[conversationId] ?? []).map((m) =>
-            m.id === msgId ? { ...m, status: 'read' } : m
-          ),
-        },
-      }));
-    }, 1700);
-
-    // Expire timed message automatically
-    if (kind === 'timed' && options?.timedSeconds) {
-      schedule(() => {
-        persist((prev) => ({
+      setSnapshot((prev) => {
+        const list = prev.messagesByConversation[conversationId] ?? [];
+        if (list.some((m) => m.id === res.id)) return prev;
+        const msg: Message = {
+          id: res.id,
+          conversationId,
+          senderId: prev.user.id,
+          senderName: prev.user.displayName,
+          kind: res.kind,
+          text: res.text,
+          createdAt: res.createdAt,
+          status: res.status,
+          isOutgoing: true,
+          timedSeconds: res.timedSeconds ?? undefined,
+        };
+        return {
           ...prev,
+          conversations: prev.conversations.map((c) =>
+            c.id === conversationId
+              ? {
+                  ...c,
+                  lastMessageText: res.text,
+                  lastMessageKind: res.kind,
+                  lastMessageTime: res.createdAt,
+                  lastMessageOutgoing: true,
+                  lastMessageStatus: res.status,
+                }
+              : c
+          ),
           messagesByConversation: {
             ...prev.messagesByConversation,
-            [conversationId]: (prev.messagesByConversation[conversationId] ?? []).map((m) =>
-              m.id === msgId ? { ...m, expired: true, text: 'Timed message expired' } : m
-            ),
+            [conversationId]: [...list, msg],
           },
-        }));
-      }, options.timedSeconds * 1000);
+        };
+      });
+    } catch (err) {
+      Alert.alert(
+        'Gagal Mengirim Pesan',
+        err instanceof Error ? err.message : 'Periksa koneksi ke NestJS backend'
+      );
     }
   };
 
-  const sendPing = (conversationId: string) => {
+  const sendPing = async (conversationId: string) => {
     if (snapshot.settings.pingVibration) {
       Vibration.vibrate([0, 110, 70, 110]);
     }
     playBbmSound('ping');
-    sendMessage(conversationId, 'PING!!!', 'ping');
-  };
-
-  const retractMessage = (conversationId: string, messageId: string) => {
-    persist((prev) => ({
-      ...prev,
-      messagesByConversation: {
-        ...prev.messagesByConversation,
-        [conversationId]: (prev.messagesByConversation[conversationId] ?? []).map((m) =>
-          m.id === messageId
-            ? { ...m, retracted: true, text: 'Message retracted' }
-            : m
-        ),
-      },
-    }));
-  };
-
-  const sendBroadcast = (contactIds: string[], text: string) => {
-    const trimmed = text.trim();
-    if (!trimmed || contactIds.length === 0) return;
-
-    contactIds.forEach((cid) => {
-      const convId = openOrCreateChat(cid, false);
-      sendMessage(convId, `[Broadcast] ${trimmed}`, 'broadcast');
-    });
-  };
-
-  const addInviteByPin = (pin: string, message: string): { ok: boolean; error?: string } => {
-    const normalized = pin.trim().toUpperCase();
-    if (!/^[A-F0-9]{8}$/.test(normalized)) {
-      return { ok: false, error: 'BBM PIN harus 8 karakter heksadesimal (contoh: 7A3F91C0).' };
+    try {
+      const res = await nestApi.sendPing(conversationId);
+      setSnapshot((prev) => {
+        const list = prev.messagesByConversation[conversationId] ?? [];
+        if (list.some((m) => m.id === res.id)) return prev;
+        const pingMsg: Message = {
+          id: res.id,
+          conversationId,
+          senderId: prev.user.id,
+          senderName: prev.user.displayName,
+          kind: 'ping',
+          text: 'PING!!!',
+          createdAt: res.createdAt,
+          status: res.status,
+          isOutgoing: true,
+        };
+        return {
+          ...prev,
+          messagesByConversation: {
+            ...prev.messagesByConversation,
+            [conversationId]: [...list, pingMsg],
+          },
+        };
+      });
+    } catch (err) {
+      Alert.alert(
+        'PING!!! Dibatasi',
+        err instanceof Error ? err.message : 'Tunggu beberapa detik sebelum PING lagi.'
+      );
     }
-    if (normalized === snapshot.user.bbmPin) {
-      return { ok: false, error: 'Tidak bisa menambahkan PIN milik sendiri.' };
+  };
+
+  const retractMessage = async (conversationId: string, messageId: string) => {
+    try {
+      await nestApi.retractMessage(conversationId, messageId);
+      setSnapshot((prev) => ({
+        ...prev,
+        messagesByConversation: {
+          ...prev.messagesByConversation,
+          [conversationId]: (prev.messagesByConversation[conversationId] ?? []).map((m) =>
+            m.id === messageId
+              ? { ...m, retracted: true, text: 'Message retracted' }
+              : m
+          ),
+        },
+      }));
+    } catch (err) {
+      Alert.alert('Gagal Retract', err instanceof Error ? err.message : 'Error');
     }
-    const alreadyContact = snapshot.contacts.some((c) => c.bbmPin === normalized);
-    if (alreadyContact) {
-      return { ok: false, error: 'PIN ini sudah ada di daftar Contacts.' };
+  };
+
+  const sendBroadcast = async (contactIds: string[], text: string) => {
+    if (!text.trim() || contactIds.length === 0) return;
+    try {
+      await nestApi.sendBroadcast(contactIds, text);
+      await refreshAll();
+    } catch (err) {
+      Alert.alert('Gagal Broadcast', err instanceof Error ? err.message : 'Error');
     }
-
-    const color =
-      BBM_PALETTE.avatarColors[snapshot.invites.length % BBM_PALETTE.avatarColors.length];
-    persist((prev) => ({
-      ...prev,
-      invites: [
-        {
-          id: `inv_${Date.now()}`,
-          direction: 'sent',
-          bbmPin: normalized,
-          displayName: `BBM User (${normalized})`,
-          message: message.trim() || 'Hi, please add me on BBM!',
-          createdAt: nowTimeLabel(),
-          avatarColor: color,
-        },
-        ...prev.invites,
-      ],
-    }));
-    return { ok: true };
   };
 
-  const acceptInvite = (inviteId: string) => {
-    const inv = snapshot.invites.find((i) => i.id === inviteId);
-    if (!inv) return;
-
-    persist((prev) => ({
-      ...prev,
-      invites: prev.invites.filter((i) => i.id !== inviteId),
-      contacts: [
-        {
-          id: `c_${Date.now()}`,
-          bbmPin: inv.bbmPin,
-          displayName: inv.displayName,
-          statusMessage: 'Just joined BBM!',
-          availability: 'available' as AvailabilityStatus,
-          avatarColor: inv.avatarColor,
-          category: 'Friends',
-          lastSeen: 'Online',
-        },
-        ...prev.contacts,
-      ],
-    }));
+  const addInviteByPin = async (pin: string, message: string): Promise<ActionResult> => {
+    try {
+      await nestApi.sendInviteByPin(pin, message);
+      await refreshAll();
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal mengirim undangan PIN',
+      };
+    }
   };
 
-  const declineInvite = (inviteId: string) => {
-    persist((prev) => ({
-      ...prev,
-      invites: prev.invites.filter((i) => i.id !== inviteId),
-    }));
+  const acceptInvite = async (inviteId: string) => {
+    await nestApi.acceptInvite(inviteId);
+    await refreshAll();
   };
 
-  const postFeedStatus = (content: string) => {
-    const trimmed = content.trim();
-    if (!trimmed) return;
-    persist((prev) => ({
-      ...prev,
-      user: { ...prev.user, statusMessage: trimmed },
-      feeds: [
-        {
-          id: `feed_${Date.now()}`,
-          authorId: prev.user.id,
-          authorName: prev.user.displayName,
-          authorAvatarColor: prev.user.avatarColor,
-          type: 'status',
-          content: trimmed,
-          createdAt: 'Just now',
-          likes: 0,
-          likedByMe: false,
-        },
-        ...prev.feeds,
-      ],
-    }));
+  const declineInvite = async (inviteId: string) => {
+    await nestApi.declineInvite(inviteId);
+    await refreshAll();
   };
 
-  const toggleFeedLike = (feedId: string) => {
-    persist((prev) => ({
-      ...prev,
-      feeds: prev.feeds.map((f) =>
-        f.id === feedId
-          ? {
-              ...f,
-              likedByMe: !f.likedByMe,
-              likes: f.likedByMe ? Math.max(0, f.likes - 1) : f.likes + 1,
-            }
-          : f
-      ),
-    }));
+  const postFeedStatus = async (content: string) => {
+    if (!content.trim()) return;
+    await nestApi.createFeedPost(content);
+    await refreshAll();
   };
 
-  const toggleGroupListItem = (groupId: string, itemId: string) => {
-    persist((prev) => ({
-      ...prev,
-      groups: prev.groups.map((g) =>
-        g.id === groupId
-          ? {
-              ...g,
-              lists: g.lists.map((it) =>
-                it.id === itemId ? { ...it, completed: !it.completed } : it
-              ),
-            }
-          : g
-      ),
-    }));
+  const toggleFeedLike = async (feedId: string) => {
+    await nestApi.toggleFeedLike(feedId);
+    await refreshAll();
   };
 
-  const addGroupListItem = (groupId: string, title: string) => {
-    const trimmed = title.trim();
-    if (!trimmed) return;
-    persist((prev) => ({
-      ...prev,
-      groups: prev.groups.map((g) =>
-        g.id === groupId
-          ? {
-              ...g,
-              lists: [
-                ...g.lists,
-                {
-                  id: `gl_${Date.now()}`,
-                  title: trimmed,
-                  assignedTo: prev.user.displayName.split(' ')[0],
-                  completed: false,
-                },
-              ],
-            }
-          : g
-      ),
-    }));
+  const toggleGroupListItem = async (groupId: string, itemId: string) => {
+    await nestApi.toggleGroupListItem(groupId, itemId);
+    await refreshAll();
   };
 
-  const addGroupEvent = (
+  const addGroupListItem = async (groupId: string, title: string) => {
+    await nestApi.addGroupListItem(groupId, title, snapshot.user.displayName);
+    await refreshAll();
+  };
+
+  const addGroupEvent = async (
     groupId: string,
     title: string,
     dateLabel: string,
     location: string
   ) => {
-    if (!title.trim()) return;
-    persist((prev) => ({
-      ...prev,
-      groups: prev.groups.map((g) =>
-        g.id === groupId
-          ? {
-              ...g,
-              events: [
-                ...g.events,
-                {
-                  id: `ge_${Date.now()}`,
-                  title: title.trim(),
-                  dateLabel: dateLabel.trim() || 'TBA',
-                  location: location.trim() || 'Online',
-                },
-              ],
-            }
-          : g
-      ),
-    }));
+    await nestApi.addGroupEvent(groupId, title, dateLabel, location);
+    await refreshAll();
   };
 
-  const toggleChannelSubscription = (channelId: string) => {
-    persist((prev) => ({
-      ...prev,
-      channels: prev.channels.map((ch) =>
-        ch.id === channelId
-          ? {
-              ...ch,
-              subscribed: !ch.subscribed,
-              subscribers: ch.subscribed ? ch.subscribers - 1 : ch.subscribers + 1,
-            }
-          : ch
-      ),
-    }));
+  const toggleChannelSubscription = async (channelId: string) => {
+    await nestApi.toggleChannelSubscription(channelId);
+    await refreshAll();
   };
 
-  const toggleChannelPostLike = (channelId: string, postId: string) => {
-    persist((prev) => ({
-      ...prev,
-      channels: prev.channels.map((ch) =>
-        ch.id === channelId
-          ? {
-              ...ch,
-              posts: ch.posts.map((p) =>
-                p.id === postId
-                  ? {
-                      ...p,
-                      likedByMe: !p.likedByMe,
-                      likes: p.likedByMe ? Math.max(0, p.likes - 1) : p.likes + 1,
-                    }
-                  : p
-              ),
-            }
-          : ch
-      ),
-    }));
+  const toggleChannelPostLike = async (_channelId: string, postId: string) => {
+    await nestApi.toggleChannelPostLike(postId);
+    await refreshAll();
   };
 
-  const updateProfile = (
+  const updateProfile = async (
     patch: Partial<
       Pick<
         UserProfile,
@@ -519,14 +619,18 @@ export const BbmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       >
     >
   ) => {
-    persist((prev) => ({
+    const updated = await nestApi.updateProfile(patch);
+    setSnapshot((prev) => ({
       ...prev,
-      user: { ...prev.user, ...patch },
+      user: { ...prev.user, ...updated },
     }));
   };
 
   const updateSettings = (patch: Partial<AppSettings>) => {
-    persist((prev) => ({
+    if (patch.apiBaseUrl) {
+      setApiBaseUrl(patch.apiBaseUrl);
+    }
+    setSnapshot((prev) => ({
       ...prev,
       settings: { ...prev.settings, ...patch },
     }));
@@ -549,11 +653,17 @@ export const BbmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     () => ({
       ready,
       isAuthenticated,
+      socketConnected,
+      apiBaseUrl,
       snapshot,
       theme,
       chatFontSizePx,
+      setApiBaseUrl,
+      register,
       signIn,
       signOut,
+      refreshAll,
+      loadConversationMessages,
       markConversationRead,
       openOrCreateChat,
       sendMessage,
@@ -574,7 +684,7 @@ export const BbmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       updateSettings,
       resetDemoData,
     }),
-    [ready, isAuthenticated, snapshot, theme, chatFontSizePx]
+    [ready, isAuthenticated, socketConnected, apiBaseUrl, snapshot, theme, chatFontSizePx]
   );
 
   return <BbmContext.Provider value={value}>{children}</BbmContext.Provider>;
